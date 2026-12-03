@@ -195,6 +195,23 @@ def fetch_scenes(site: config.Site, start: str, end: str, limit: int = 80) -> li
     return scenes
 
 
+def fetch_range(site: config.Site, start: str, end: str) -> list[dict]:
+    """ดึงช่วงยาวโดยแบ่งทีละปี (getInfo ครั้งเดียวทั้งช่วงจะใหญ่เกิน/timeout)
+    ปีหนึ่งมีราว 70 ภาพต่อไทล์ จุดที่อยู่รอยต่อไทล์ได้ ~140 จึงตั้งเพดานต่อปีไว้ 400"""
+    s0 = dt.date.fromisoformat(start)
+    e0 = dt.date.fromisoformat(end)
+    out: list[dict] = []
+    for y in range(s0.year, e0.year + 1):
+        a = max(s0, dt.date(y, 1, 1))
+        b = min(e0, dt.date(y + 1, 1, 1))
+        if a >= b:
+            continue
+        got = fetch_scenes(site, a.isoformat(), b.isoformat(), limit=400)
+        log.info("[%s] %s → %s: %d ภาพ", site.slug, a, b, len(got))
+        out += got
+    return out
+
+
 # ---------- ภาพ PNG ซ้อนแผนที่ ----------
 def overlay_path(site: config.Site, image_id: str, kind: str):
     return site.overlay_dir / f"{image_id}_{kind}_{config.aoi_key(site)}.png"
@@ -251,14 +268,24 @@ def save_store(site: config.Site, store: dict) -> None:
     tmp.replace(site.scenes_file)
 
 
-def refresh(site: config.Site | None = None, days: int | None = None) -> dict:
+# ภาพ Sentinel-2 L2A ชุดแรกใน GEE (ที่สระของเราภาพแรกคือ 2018-02-11)
+S2_SR_FIRST_DATE = "2017-03-28"
+
+
+def refresh(site: config.Site | None = None, days: int | None = None, start: str | None = None,
+            auto_overlays: bool = True) -> dict:
+    """ดึงภาพช่วงล่าสุด `days` วัน (ค่าเริ่มต้น LOOKBACK_DAYS) หรือตั้งแต่วันที่ `start`
+    แล้วรวมกับของเดิม (ภาพเก่าที่เคยดึงไว้ไม่หาย)"""
     site = _site(site)
     init()
-    days = days or config.LOOKBACK_DAYS
     end = dt.date.today() + dt.timedelta(days=1)
-    start = end - dt.timedelta(days=days)
-    log.info("[%s] Fetching Sentinel-2 %s → %s", site.slug, start, end)
-    scenes = fetch_scenes(site, start.isoformat(), end.isoformat())
+    if start:
+        start_d = max(dt.date.fromisoformat(start), dt.date.fromisoformat(S2_SR_FIRST_DATE))
+    else:
+        start_d = end - dt.timedelta(days=days or config.LOOKBACK_DAYS)
+    log.info("[%s] Fetching Sentinel-2 %s → %s", site.slug, start_d, end)
+    scenes = fetch_range(site, start_d.isoformat(), end.isoformat())
+    scenes.sort(key=lambda s: s["time_ms"], reverse=True)  # สร้างภาพซ้อนอัตโนมัติให้ภาพใหม่ก่อน
 
     store = load_store(site)
     old = {s["image_id"]: s for s in store.get("scenes", [])}
@@ -267,7 +294,7 @@ def refresh(site: config.Site | None = None, days: int | None = None) -> dict:
         # ภาพที่สร้างจากขอบเขตเก่าทิ้งไป (สร้างใหม่ตามขอบเขตปัจจุบัน)
         s["overlays"] = valid_overlays(site, old.get(s["image_id"], {}).get("overlays"))
         good = s["clear_frac"] >= config.MIN_CLEAR_FRAC and s["water_px"] > 0
-        if good and made < config.MAX_AUTO_OVERLAYS and not s["overlays"]:
+        if auto_overlays and good and made < config.MAX_AUTO_OVERLAYS and not s["overlays"]:
             try:
                 s["overlays"] = {k: make_overlay(site, s["image_id"], k) for k in VIS}
                 made += 1
@@ -288,4 +315,5 @@ def refresh(site: config.Site | None = None, days: int | None = None) -> dict:
         "scenes": merged,
     }
     save_store(site, store)
-    return {"site": site.slug, "fetched": len(scenes), "new_overlays": made, "total": len(merged)}
+    return {"site": site.slug, "fetched": len(scenes), "new_overlays": made, "total": len(merged),
+            "first": merged[-1]["datetime"] if merged else None}
